@@ -20,7 +20,11 @@ mailbox. They are opinions of models, not of users. Nobody has judged it on a re
   of Send on the Autopilot page
 - [x] Run 10: Autopilot answered a new mail on its own on 2026-11-20 11:35, nobody pressing Send
   (a mail sent to the mailbox by itself, in a harness outside the app; see Run 10)
-- [ ] Open: see the first mail from another person answered by the running app
+- [x] The running app answered a mail from another person on its own on 2026-12-08 08:25
+  (read on 2026-12-08 from `~/.titip/autopilot.json`, read only: a `sent` event at 08:25 to a recruiter who
+  wrote about an application, and the day's count of automatic answers at 1. Only the automatic path raises
+  that count; a press of Send does not. Four earlier `sent` events, 1 to 7 Dec, cannot be told apart from a
+  press of Send afterwards, because the count is kept for the current day only)
 
 ## Assumptions
 
