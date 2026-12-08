@@ -184,10 +184,14 @@ thing: do you have to do something yourself because of it?
 - **No usable answer from the model**: the mail is marked unread again and read at the next look,
   three times in all, then kept for you. A mail is never marked read because something failed.
 
-Tidying answers nobody: these mails get no reply, whatever they say. It does not open the mail that
-was unread when you switched it on, nor the mail Autopilot already keeps for you. A mail you mark
-unread yourself is read again at the next look, unless it is one that tidying keeps for you.
-`"on": false` switches it off again.
+Tidying answers nobody: these mails get no reply, whatever they say. It looks only at mail that
+arrived after you switched it on, so what was unread before is never opened, and it leaves the mail
+Autopilot already keeps for you. A mail you mark unread yourself is read again at the next look,
+unless it is one that tidying keeps for you. `"on": false` switches it off again.
+
+A program that mails you the same notice again and again, word for word, would fill the inbox with
+unread copies. Of a notice tidying keeps for you, only the newest copy stays unread: the older ones
+are opened and stay read, and the notice is listed once.
 
 The sender is always whoever wrote the last message of the thread. Gmail shows only the name of
 somebody you have written to before, a recruiter answering your application for one. Autopilot then
@@ -310,7 +314,7 @@ last sealed state from the relay, which costs one request and asks the PC nothin
 
 A request that gets no reply is made again for a few seconds before any of this is shown, and one
 that hangs for 10 seconds is dropped and made again: a phone that just woke up often hands the page
-a dead connection first. Under the list the page names its version (`Titip 0.17.0`). A Home Screen
+a dead connection first. Under the list the page names its version (`Titip 0.17.1`). A Home Screen
 icon that has been open for more than 12 hours reloads itself the next time you come back to it,
 so it does not keep running an old page. The page for any network keeps its own files on the
 phone (the page, never mail), so its icon opens without a connection too and says that the phone

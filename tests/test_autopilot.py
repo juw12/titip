@@ -344,33 +344,61 @@ class Loop(unittest.TestCase):
 
 
 class WholeBox(Box):
-    """A mailbox that also holds unread mail the answer pass never lists, and knows what is read."""
+    """A mailbox that also holds unread mail the answer pass never lists. It knows when a mail
+    arrived and whether it is read, and two of its mails may show the same row text."""
 
-    def __init__(self):
+    def __init__(self, clock):
         super().__init__()
-        self.other = {}
-        self.was_read = []
+        self.clock = clock
+        self.arrived = {}  # the answer pass's mail: key -> when
         self.now_read = set()
+        self.other = []  # the rest, oldest first: {"key", "mail", "at", "read"}
+        self.entry = None  # the mail that is open, when it is one of the rest
+        self.was_read = []
+
+    def put(self, key, sender, address, subject, text):
+        super().put(key, sender, address, subject, text)
+        self.arrived[key] = self.clock()
 
     def put_other(self, key, sender, address, subject, text):
-        self.other[key] = brain.Mail(self.address, sender, address, subject, text)
-        self.now_read.discard(key)
+        self.other.append({"key": key, "mail": brain.Mail(self.address, sender, address, subject, text),
+                           "at": self.clock(), "read": False})
+
+    def age(self, key):
+        """Two days on: the answer pass no longer lists this mail."""
+        self.other.append({"key": key, "mail": self.mail.pop(key), "at": self.arrived.pop(key), "read": key in self.now_read})
+
+    def unread_copies(self, key):
+        return [entry["at"] for entry in self.other if entry["key"] == key and not entry["read"]]
 
     def open(self, account, query):
-        if query != autopilot.TIDY_QUERY:
+        if not query.startswith(autopilot.TIDY_QUERY + " after:"):
             return super().open(account, query)
         self.opened.append(query)
-        self.rows = [Row(key) for key in (*self.mail, *self.other) if key not in self.now_read]
+        since = int(query.rsplit(":", 1)[1])
+        self.rows = [Row(key) for key in self.mail if key not in self.now_read and self.arrived[key] > since]
+        for entry in reversed(self.other):  # the newest first, as Gmail lists them
+            if not entry["read"] and entry["at"] > since:
+                row = Row(entry["key"])
+                row.entry = entry
+                self.rows.append(row)
         return self.address
 
     def read(self, row, mailbox):
         self.was_read.append(row.key)
-        self.now_read.add(row.key)
         self.last = row.key
-        return self.mail.get(row.key) or self.other[row.key]
+        self.entry = getattr(row, "entry", None)
+        if self.entry is None:
+            self.now_read.add(row.key)
+            return self.mail[row.key]
+        self.entry["read"] = True
+        return self.entry["mail"]
 
     def keep_unread(self):
-        self.now_read.discard(self.last)
+        if self.entry is None:
+            self.now_read.discard(self.last)
+        else:
+            self.entry["read"] = False
         return super().keep_unread()
 
 
@@ -381,7 +409,7 @@ class Tidy(unittest.TestCase):
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
         self.now = 1_800_000_000.0
-        self.box = WholeBox()
+        self.box = WholeBox(lambda: self.now)
         self.needs = set()  # words of the mails the model says need the owner
         self.fails = set()  # words of the mails the model fails on
         self.sorted = []  # the tidy questions the model was asked
@@ -389,7 +417,7 @@ class Tidy(unittest.TestCase):
         self.pilot.command("switch", on=True)
         self.pilot.check()  # the first look of the answer pass
         self.pilot.command("tidy", on=True)
-        self.pilot.check()  # the first look of the tidy pass
+        self.now += 60  # what the tests put in the box arrives after tidying was switched on
 
     def ask(self, prompt):
         if "You sort the inbox" not in prompt:
@@ -399,43 +427,49 @@ class Tidy(unittest.TestCase):
             raise TimeoutError
         return json.dumps({"needs": any(word in prompt for word in self.needs), "reason": "because", "summary": "what to do"})
 
-    def make(self):
-        return Autopilot(Path(self.folder.name), self.box, self.ask, clock=lambda: self.now)
+    def make(self, home=None, box=None):
+        return Autopilot(Path(home or self.folder.name), box or self.box, self.ask, clock=lambda: self.now)
 
     def kinds(self):
         return [event["kind"] for event in self.pilot.state["events"]]
 
+    def tidy_looks(self, box=None):
+        return [query for query in (box or self.box).opened if query.startswith(autopilot.TIDY_QUERY + " after:")]
+
     def test_it_is_off_until_you_ask(self):
-        box = WholeBox()
+        box = WholeBox(lambda: self.now)
         with tempfile.TemporaryDirectory() as home:
-            pilot = Autopilot(Path(home), box, self.ask, clock=lambda: self.now)
+            pilot = self.make(home, box)
             self.assertFalse(pilot.snapshot()["tidy"])
             pilot.command("switch", on=True)
             pilot.check()
+            self.now += 60
             box.put_other("digest", "Nadia", box.address, "Daily digest", "All is well")
             pilot.check()
-            self.assertEqual(box.was_read, [])
-            self.assertNotIn(autopilot.TIDY_QUERY, box.opened)
+            self.assertEqual((box.was_read, self.tidy_looks(box)), ([], []))
 
-    def test_what_was_unread_when_it_was_switched_on_is_not_opened(self):
-        box = WholeBox()
+    def test_what_was_unread_when_it_was_switched_on_is_never_listed(self):
+        box = WholeBox(lambda: self.now)
         box.put_other("old", "Shop", "no-reply@shop.example", "Receipt", "Thanks for your order")
         with tempfile.TemporaryDirectory() as home:
-            pilot = Autopilot(Path(home), box, self.ask, clock=lambda: self.now)
+            pilot = self.make(home, box)
             pilot.command("switch", on=True)
+            self.now += 10
             pilot.command("tidy", on=True)
+            self.assertIn("What is unread now is left as it is.", pilot.state["events"][-1]["text"])
             pilot.check()
-            self.assertIn("1 other unread mail was already there", pilot.state["events"][-1]["text"])
             pilot.check()
-            self.assertEqual(box.was_read, [])  # still not opened on later looks
+            self.assertEqual(box.was_read, [])
+            self.assertEqual(set(self.tidy_looks(box)), {f"in:inbox is:unread after:{int(self.now)}"})
+            self.now += 60
             box.put_other("new", "Shop", "no-reply@shop.example", "Another receipt", "Thanks again")
             pilot.check()
             self.assertEqual(box.was_read, ["new"])
 
     def test_what_needs_nothing_stays_read_and_what_needs_you_is_unread_and_listed(self):
         self.needs.add("sign in")
-        self.box.put_other("digest", "Nadia", self.box.address, "Daily digest", "Nine jobs ran. All is well.")
         self.box.put_other("signin", "Nadia", self.box.address, "The helper needs you", "Please sign in once.")
+        self.box.put_other("digest", "Nadia", self.box.address, "Daily digest", "Nine jobs ran. All is well.")
         self.pilot.check()
         self.assertEqual(self.box.was_read, ["digest", "signin"])
         self.assertEqual(self.box.unread_again, ["signin"])
@@ -470,7 +504,7 @@ class Tidy(unittest.TestCase):
         self.pilot.check()
         self.assertEqual(self.box.was_read.count("bill"), 1)  # kept for you by the answer pass: tidying leaves it unread
         self.assertEqual(len(self.box.sent), 5)
-        self.box.other["bill"] = self.box.mail.pop("bill")  # two days on, the answer pass no longer lists it
+        self.box.age("bill")
         self.pilot.check()
         self.assertEqual(self.box.was_read.count("bill"), 1)  # it still waits for you, unopened
         self.assertEqual(self.sorted, [])
@@ -496,6 +530,7 @@ class Tidy(unittest.TestCase):
         self.pilot.check()
         self.assertEqual(self.box.was_read, ["r1"] * autopilot.MAX_TRIES)  # then it is left alone, unread
         self.assertEqual(self.pilot.state["tidyTries"], {})
+        self.assertEqual(len(self.box.unread_copies("r1")), 1)
 
     def test_an_answer_that_is_no_verdict_keeps_the_mail_unread(self):
         self.pilot.ask = answer()  # the model answers the other question
@@ -504,19 +539,39 @@ class Tidy(unittest.TestCase):
         self.assertEqual((self.kinds()[-1], self.box.unread_again, self.box.sent), ("retry", ["r1"], []))
 
     def test_a_new_copy_of_a_mail_that_stayed_read_is_read_again(self):
-        self.box.put_other("alert", "Nadia", self.box.address, "Backup done", "All files copied.")
+        self.box.put_other("done", "Nadia", self.box.address, "Backup done", "All files copied.")
         self.pilot.check()
-        self.box.put_other("alert", "Nadia", self.box.address, "Backup done", "All files copied.")  # the same row text, a day later
+        self.now += 86400
+        self.box.put_other("done", "Nadia", self.box.address, "Backup done", "All files copied.")  # the same row text, a day later
         self.pilot.check()
-        self.assertEqual(self.box.was_read, ["alert", "alert"])
-        self.assertEqual(self.box.unread_again, [])
+        self.assertEqual((self.box.was_read, len(self.sorted)), (["done", "done"], 2))
+        self.assertEqual((self.box.unread_again, self.box.unread_copies("done")), ([], []))
+
+    def test_of_a_notice_kept_for_you_only_the_newest_copy_stays_unread(self):
+        self.needs.add("sign in")
+        notice = ("signin", "Nadia", self.box.address, "The helper needs you", "Please sign in once.")
+        self.box.put_other(*notice)
+        self.pilot.check()
+        for copy in (2, 3):
+            self.now += 7200
+            self.box.put_other(*notice)  # the same notice again, word for word
+            self.pilot.check()
+            self.assertEqual(self.box.unread_copies("signin"), [self.now])  # the newest, and only that one
+            self.assertEqual(len(self.box.was_read), copy)  # the copy before it was opened, and stays read
+            self.assertIn("newer copy", self.pilot.state["events"][-1]["text"])
+        self.assertEqual(len(self.sorted), 1)  # the model was asked once
+        self.assertEqual(self.box.unread_again, ["signin"])
+        self.assertEqual(len(self.pilot.snapshot()["held"]), 1)  # and it is listed once
+        self.pilot.check()
+        self.assertEqual(len(self.box.was_read), 3)
 
     def test_switching_it_on_again_leaves_what_piled_up_meanwhile(self):
         self.pilot.command("tidy", on=False)
         self.box.put_other("meanwhile", "Shop", "no-reply@shop.example", "Receipt", "Thanks")
         self.pilot.check()
+        self.now += 60
         self.pilot.command("tidy", on=True)
-        self.pilot.check()
+        self.now += 60
         self.pilot.check()
         self.assertEqual(self.box.was_read, [])
 
@@ -526,10 +581,22 @@ class Tidy(unittest.TestCase):
         self.pilot.check()
         again = self.make()
         self.assertTrue(again.snapshot()["tidy"])
+        self.assertEqual(again.state["tidySince"], self.pilot.state["tidySince"])
         again.check()
         self.assertEqual(self.box.was_read, ["kept"])  # what it kept for you is remembered too
         with self.assertRaises(ValueError):
             self.pilot.command("tidy", on="yes")
+
+    def test_switched_on_by_0_17_0_it_starts_from_the_next_look(self):
+        with self.pilot._lock:
+            self.pilot.state["tidySince"] = 0  # 0.17.0 kept no moment
+        self.box.put_other("before", "Shop", "no-reply@shop.example", "Receipt", "Thanks")
+        self.pilot.check()
+        self.assertEqual(self.pilot.state["tidySince"], int(self.now))
+        self.now += 60
+        self.box.put_other("after", "Shop", "no-reply@shop.example", "Another receipt", "Thanks again")
+        self.pilot.check()
+        self.assertEqual(self.box.was_read, ["after"])
 
     def test_a_mailbox_that_cannot_be_read_is_reported_once(self):
         def closed(account, query):
