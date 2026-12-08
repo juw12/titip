@@ -343,6 +343,204 @@ class Loop(unittest.TestCase):
         self.assertNotIn('"big"', query)
 
 
+class WholeBox(Box):
+    """A mailbox that also holds unread mail the answer pass never lists, and knows what is read."""
+
+    def __init__(self):
+        super().__init__()
+        self.other = {}
+        self.was_read = []
+        self.now_read = set()
+
+    def put_other(self, key, sender, address, subject, text):
+        self.other[key] = brain.Mail(self.address, sender, address, subject, text)
+        self.now_read.discard(key)
+
+    def open(self, account, query):
+        if query != autopilot.TIDY_QUERY:
+            return super().open(account, query)
+        self.opened.append(query)
+        self.rows = [Row(key) for key in (*self.mail, *self.other) if key not in self.now_read]
+        return self.address
+
+    def read(self, row, mailbox):
+        self.was_read.append(row.key)
+        self.now_read.add(row.key)
+        self.last = row.key
+        return self.mail.get(row.key) or self.other[row.key]
+
+    def keep_unread(self):
+        self.now_read.discard(self.last)
+        return super().keep_unread()
+
+
+class Tidy(unittest.TestCase):
+    """The tidy pass: the unread mail the answer pass never lists. Read, never answered."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.now = 1_800_000_000.0
+        self.box = WholeBox()
+        self.needs = set()  # words of the mails the model says need the owner
+        self.fails = set()  # words of the mails the model fails on
+        self.sorted = []  # the tidy questions the model was asked
+        self.pilot = self.make()
+        self.pilot.command("switch", on=True)
+        self.pilot.check()  # the first look of the answer pass
+        self.pilot.command("tidy", on=True)
+        self.pilot.check()  # the first look of the tidy pass
+
+    def ask(self, prompt):
+        if "You sort the inbox" not in prompt:
+            return answer()(prompt)
+        self.sorted.append(prompt)
+        if any(word in prompt for word in self.fails):
+            raise TimeoutError
+        return json.dumps({"needs": any(word in prompt for word in self.needs), "reason": "because", "summary": "what to do"})
+
+    def make(self):
+        return Autopilot(Path(self.folder.name), self.box, self.ask, clock=lambda: self.now)
+
+    def kinds(self):
+        return [event["kind"] for event in self.pilot.state["events"]]
+
+    def test_it_is_off_until_you_ask(self):
+        box = WholeBox()
+        with tempfile.TemporaryDirectory() as home:
+            pilot = Autopilot(Path(home), box, self.ask, clock=lambda: self.now)
+            self.assertFalse(pilot.snapshot()["tidy"])
+            pilot.command("switch", on=True)
+            pilot.check()
+            box.put_other("digest", "Nadia", box.address, "Daily digest", "All is well")
+            pilot.check()
+            self.assertEqual(box.was_read, [])
+            self.assertNotIn(autopilot.TIDY_QUERY, box.opened)
+
+    def test_what_was_unread_when_it_was_switched_on_is_not_opened(self):
+        box = WholeBox()
+        box.put_other("old", "Shop", "no-reply@shop.example", "Receipt", "Thanks for your order")
+        with tempfile.TemporaryDirectory() as home:
+            pilot = Autopilot(Path(home), box, self.ask, clock=lambda: self.now)
+            pilot.command("switch", on=True)
+            pilot.command("tidy", on=True)
+            pilot.check()
+            self.assertIn("1 other unread mail was already there", pilot.state["events"][-1]["text"])
+            pilot.check()
+            self.assertEqual(box.was_read, [])  # still not opened on later looks
+            box.put_other("new", "Shop", "no-reply@shop.example", "Another receipt", "Thanks again")
+            pilot.check()
+            self.assertEqual(box.was_read, ["new"])
+
+    def test_what_needs_nothing_stays_read_and_what_needs_you_is_unread_and_listed(self):
+        self.needs.add("sign in")
+        self.box.put_other("digest", "Nadia", self.box.address, "Daily digest", "Nine jobs ran. All is well.")
+        self.box.put_other("signin", "Nadia", self.box.address, "The helper needs you", "Please sign in once.")
+        self.pilot.check()
+        self.assertEqual(self.box.was_read, ["digest", "signin"])
+        self.assertEqual(self.box.unread_again, ["signin"])
+        self.assertEqual(self.kinds()[-2:], ["left", "held"])
+        self.assertIn("stays read", self.pilot.state["events"][-2]["text"])
+        held = self.pilot.snapshot()["held"]
+        self.assertEqual([(item["subject"], item["summary"], item["draft"]) for item in held],
+                         [("The helper needs you", "what to do", "")])
+        self.pilot.check()
+        self.assertEqual(self.box.was_read, ["digest", "signin"])  # neither is opened a second time
+        self.assertEqual(self.box.sent, [])
+
+    def test_it_answers_nobody(self):
+        self.box.put_other("late", "Tomas Lind", "tomas@lind.example", "Your template", "Is it free? I asked last week.")
+        self.pilot.check()
+        self.assertEqual(self.box.was_read, ["late"])
+        self.assertEqual(self.box.sent, [])
+        self.assertEqual(len(self.sorted), 1)
+        self.assertIn("tomas@lind.example", self.pilot.state["wrote"])  # who wrote is still written down
+        self.box.put_other("note", "Nadia", self.box.address, "Note to self", "Buy stamps")
+        self.pilot.check()
+        self.assertNotIn(self.box.address, self.pilot.state["wrote"])
+
+    def test_mail_of_the_answer_pass_is_left_to_it(self):
+        for number in range(5):
+            self.box.put(f"m{number}", "Tomas", f"tomas{number}@lind.example", f"Question {number}", "Is it free?")
+        self.box.put("bill", "Harbor Print", "billing@harbor.example", "Invoice", "Please transfer the payment to our bank account.")
+        self.pilot.check()
+        self.assertEqual(self.box.was_read, ["m0", "m1", "m2"])  # the three still waiting are not tidied away
+        self.pilot.check()
+        self.assertEqual(self.box.was_read, ["m0", "m1", "m2", "m3", "m4", "bill"])
+        self.pilot.check()
+        self.assertEqual(self.box.was_read.count("bill"), 1)  # kept for you by the answer pass: tidying leaves it unread
+        self.assertEqual(len(self.box.sent), 5)
+        self.box.other["bill"] = self.box.mail.pop("bill")  # two days on, the answer pass no longer lists it
+        self.pilot.check()
+        self.assertEqual(self.box.was_read.count("bill"), 1)  # it still waits for you, unopened
+        self.assertEqual(self.sorted, [])
+
+    def test_at_most_three_are_read_per_look(self):
+        for number in range(5):
+            self.box.put_other(f"n{number}", "Shop", "no-reply@shop.example", f"Receipt {number}", "Thanks")
+        self.pilot.check()
+        self.assertEqual(len(self.box.was_read), autopilot.MAX_TIDY_PER_CHECK)
+        self.pilot.check()
+        self.assertEqual(sorted(self.box.was_read), ["n0", "n1", "n2", "n3", "n4"])
+
+    def test_a_mail_the_model_could_not_judge_is_never_marked_read(self):
+        self.fails.add("Receipt")
+        self.box.put_other("r1", "Shop", "no-reply@shop.example", "Receipt", "Thanks for your order")
+        for look in range(1, autopilot.MAX_TRIES):
+            self.pilot.check()
+            self.assertEqual(self.kinds()[-1], "retry")
+            self.assertEqual(self.box.unread_again, ["r1"] * look)
+        self.pilot.check()
+        self.assertEqual(self.kinds()[-1], "held")
+        self.assertIn("did not answer", self.pilot.snapshot()["held"][-1]["reason"])
+        self.pilot.check()
+        self.assertEqual(self.box.was_read, ["r1"] * autopilot.MAX_TRIES)  # then it is left alone, unread
+        self.assertEqual(self.pilot.state["tidyTries"], {})
+
+    def test_an_answer_that_is_no_verdict_keeps_the_mail_unread(self):
+        self.pilot.ask = answer()  # the model answers the other question
+        self.box.put_other("r1", "Shop", "no-reply@shop.example", "Receipt", "Thanks for your order")
+        self.pilot.check()
+        self.assertEqual((self.kinds()[-1], self.box.unread_again, self.box.sent), ("retry", ["r1"], []))
+
+    def test_a_new_copy_of_a_mail_that_stayed_read_is_read_again(self):
+        self.box.put_other("alert", "Nadia", self.box.address, "Backup done", "All files copied.")
+        self.pilot.check()
+        self.box.put_other("alert", "Nadia", self.box.address, "Backup done", "All files copied.")  # the same row text, a day later
+        self.pilot.check()
+        self.assertEqual(self.box.was_read, ["alert", "alert"])
+        self.assertEqual(self.box.unread_again, [])
+
+    def test_switching_it_on_again_leaves_what_piled_up_meanwhile(self):
+        self.pilot.command("tidy", on=False)
+        self.box.put_other("meanwhile", "Shop", "no-reply@shop.example", "Receipt", "Thanks")
+        self.pilot.check()
+        self.pilot.command("tidy", on=True)
+        self.pilot.check()
+        self.pilot.check()
+        self.assertEqual(self.box.was_read, [])
+
+    def test_the_choice_outlives_a_restart_and_bad_requests_are_refused(self):
+        self.box.put_other("kept", "Nadia", self.box.address, "The helper needs you", "Please sign in once.")
+        self.needs.add("sign in")
+        self.pilot.check()
+        again = self.make()
+        self.assertTrue(again.snapshot()["tidy"])
+        again.check()
+        self.assertEqual(self.box.was_read, ["kept"])  # what it kept for you is remembered too
+        with self.assertRaises(ValueError):
+            self.pilot.command("tidy", on="yes")
+
+    def test_a_mailbox_that_cannot_be_read_is_reported_once(self):
+        def closed(account, query):
+            raise SourceError("Chrome is not signed in to this Gmail account.")
+
+        self.box.open = closed
+        before = self.kinds().count("error")
+        self.pilot.check()
+        self.assertEqual(self.kinds().count("error"), before + 1)  # the answer pass said so; tidying does not repeat it
+
+
 class Demo(unittest.TestCase):
     def test_the_demo_shows_every_path(self):
         with tempfile.TemporaryDirectory() as home:

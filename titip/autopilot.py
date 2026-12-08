@@ -21,6 +21,14 @@ tell that somebody answered, a follow-up that should no longer go out for one.
 
 A mail it could not judge (the model did not answer, or the sender's address was not on the page) is
 read again at the next check, MAX_TRIES times in all, before it is kept for you with that reason.
+
+The tidy pass (setting "tidy", command tidy, on=True; off unless you ask) looks after the rest of the
+unread inbox, which the answer pass never lists: mail your own programs send you, no-reply senders,
+the other tabs, older mail. It reads up to MAX_TIDY_PER_CHECK of those per check, answers none of
+them and asks the model one thing: do you have to do something yourself? If so the mail is marked
+unread again and listed under "Waiting for you", without a draft. If not it stays read. So what is
+still unread in the inbox is what needs you. Mail that was unread when tidying was switched on is
+not opened.
 """
 
 from __future__ import annotations
@@ -47,6 +55,8 @@ MAX_TRIED = 200  # mails remembered as "being tried again"; the oldest are forgo
 MODES = ("auto", "review")  # review: every answer waits for you
 # Your own notes to yourself and no-reply senders are never opened: there is nobody to answer.
 UNREAD_QUERY = "in:inbox is:unread category:primary newer_than:2d -from:me -from:noreply -from:no-reply"
+TIDY_QUERY = "in:inbox is:unread"  # the tidy pass: everything unread, less what the answer pass lists
+MAX_TIDY_PER_CHECK = 3
 
 
 class SourceError(Exception):
@@ -85,7 +95,7 @@ class Autopilot:
         state = {
             "on": False, "mode": "auto", "accounts": [0], "seen": {}, "held": [], "events": [],
             "sent": {}, "answered": {}, "lastCheck": 0, "mailboxes": {}, "started": {}, "tries": {},
-            "leftRead": False, "wrote": {},
+            "leftRead": False, "wrote": {}, "tidy": False, "tidyStarted": {}, "tidied": {}, "tidyTries": {},
         }
         try:
             saved = json.loads(self.path.read_text(encoding="utf-8"))
@@ -151,6 +161,7 @@ class Autopilot:
                 "on": state["on"],
                 "mode": state["mode"],
                 "leftRead": bool(state["leftRead"]),
+                "tidy": bool(state["tidy"]),
                 "busy": self.busy,
                 "lastCheck": state["lastCheck"],
                 "nextCheck": state["lastCheck"] + self.interval if state["on"] else 0,
@@ -164,7 +175,7 @@ class Autopilot:
 
     # ------------------------------------------------------------ commands (any thread)
     def command(self, name: str, **details) -> dict:
-        """switch(on), mode(mode), left(read), check, send(id, text), drop(id). Slow ones run on the worker thread."""
+        """switch(on), mode(mode), left(read), tidy(on), check, send(id, text), drop(id). Slow ones run on the worker thread."""
         if name == "switch":
             with self._lock:
                 self.state["on"] = bool(details.get("on"))
@@ -180,6 +191,12 @@ class Autopilot:
                 self.state["leftRead"] = details["read"]
             self._note("switch", "Mail that needs no answer stays read." if details["read"]
                        else "Mail that needs no answer is marked unread again.")
+        elif name == "tidy" and isinstance(details.get("on"), bool):
+            with self._lock:
+                self.state["tidy"] = details["on"]
+                self.state["tidyStarted"] = {}  # what is unread at the next look was there before: it stays yours
+            self._note("switch", "The rest of the unread inbox is tidied: what needs nothing from you stays read."
+                       if details["on"] else "The rest of the unread inbox is left as it is.")
         elif name == "drop":
             item = self._take(str(details.get("id", "")))
             if item:
@@ -240,17 +257,22 @@ class Autopilot:
         with self._lock:
             self.state["lastCheck"] = int(self.clock())
         for index in list(self.state["accounts"]):
-            self._check_mailbox(index)
+            answering = self._check_mailbox(index)
+            if answering is not None and self.state["tidy"]:
+                self._tidy_mailbox(index, answering)
         self._changed()
 
-    def _check_mailbox(self, index: int) -> None:
+    def _check_mailbox(self, index: int) -> set | None:
+        """The answer pass. Returns the keys of the mails it lists, None when the mailbox could not be read."""
         name = self.state["mailboxes"].get(str(index), f"Gmail account {index + 1}")
         self._set_busy(f"Looking for new mail in {name}")
         try:
             mailbox = self.source.open(index, UNREAD_QUERY)
             with self._lock:
                 self.state["mailboxes"][str(index)] = mailbox
-            rows = [row for row in self.source.unread() if row.key not in self.state["seen"]]
+            listed = self.source.unread()
+            answering = {row.key for row in listed}
+            rows = [row for row in listed if row.key not in self.state["seen"]]
             if str(index) not in self.state["started"]:
                 # The first look at a mailbox: what was already unread stays yours. Only mail that
                 # arrives from now on is opened, so switching Autopilot on never answers a backlog.
@@ -260,7 +282,7 @@ class Autopilot:
                         self.state["seen"][row.key] = int(self.clock())
                 waiting = f"{len(rows)} unread mails were" if len(rows) != 1 else "1 unread mail was"
                 self._note("left", f"Watching {mailbox} from now on. {waiting} already there and left for you, unopened.", mailbox)
-                return
+                return answering
             for position in range(min(len(rows), MAX_PER_CHECK)):
                 if position:  # the list was left to read a mail: open it again and find the row by its text
                     self.source.open(index, UNREAD_QUERY)
@@ -271,6 +293,49 @@ class Autopilot:
                 else:
                     row = rows[0]
                 self._handle(index, mailbox, row)
+            return answering
+        except SourceError as error:
+            self._note("error", str(error), name)
+            return None
+        finally:
+            try:
+                self.source.close()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------ the tidy pass
+    def _tidy_mailbox(self, index: int, answering: set) -> None:
+        """The unread mail the answer pass does not list, at most MAX_TIDY_PER_CHECK. None of it is answered."""
+        name = self.state["mailboxes"].get(str(index), f"Gmail account {index + 1}")
+        self._set_busy(f"Tidying {name}")
+
+        def waiting() -> list:
+            # not the answer pass's mail (listed now, or handled before), and not what tidying already kept for you
+            skip = answering | set(self.state["seen"]) | set(self.state["tidied"])
+            return [row for row in self.source.unread() if row.key not in skip]
+
+        try:
+            mailbox = self.source.open(index, TIDY_QUERY)
+            rows = waiting()
+            if str(index) not in self.state["tidyStarted"]:
+                # As with answering: what was unread when tidying was switched on stays yours, unopened.
+                with self._lock:
+                    self.state["tidyStarted"][str(index)] = int(self.clock())
+                    for row in rows:
+                        self._kept_by_tidy(row.key)
+                there = f"{len(rows)} other unread mails were" if len(rows) != 1 else "1 other unread mail was"
+                self._note("left", f"Tidying {mailbox} from now on. {there} already there and left for you, unopened.", mailbox)
+                return
+            for position in range(min(len(rows), MAX_TIDY_PER_CHECK)):
+                if position:  # the list was left to read a mail: open it again and find the row by its text
+                    self.source.open(index, TIDY_QUERY)
+                    current = {row.key: row for row in waiting()}
+                    row = current.get(rows[position].key)
+                    if row is None:
+                        continue
+                else:
+                    row = rows[0]
+                self._tidy(index, mailbox, row)
         except SourceError as error:
             self._note("error", str(error), name)
         finally:
@@ -278,6 +343,46 @@ class Autopilot:
                 self.source.close()
             except Exception:
                 pass
+
+    def _kept_by_tidy(self, key: str) -> None:
+        """Remembers a mail the tidy pass leaves unread, so it is not opened again. Call with the lock held."""
+        tidied = self.state["tidied"]
+        tidied[key] = int(self.clock())
+        for old in sorted(tidied, key=tidied.get)[:-MAX_SEEN]:
+            del tidied[old]
+
+    def _tidy(self, index: int, mailbox: str, row) -> None:
+        """Reads one mail and asks whether it needs you. It stays read only when the model clearly says no."""
+        self._set_busy(f"Reading a mail in {mailbox}")
+        mail = self.source.read(row, mailbox)
+        if mail.address and mail.address.lower() != mailbox.lower():
+            self._wrote(mail.address)
+        self._set_busy(f"Thinking about a mail from {mail.sender or mail.address or mailbox}")
+        verdict = brain.needs_owner(mail, self.ask)
+        if self._try_again(row.key, verdict, seen="tidied", tries="tidyTries"):
+            self._keep_unread()
+            tries = self.state["tidyTries"][row.key]
+            return self._note("retry", f"{verdict.reason} Trying again at the next check (try {tries} of {MAX_TRIES}).",
+                              mailbox, mail.sender, mail.subject)
+        if not verdict.needs:
+            return self._note("left", f"Needs nothing from you, so it stays read: {verdict.reason}.",
+                              mailbox, mail.sender, mail.subject)
+        self._keep_unread()
+        with self._lock:
+            self._kept_by_tidy(row.key)
+            self.state["held"].append({
+                "id": secrets.token_hex(6), "at": int(self.clock()), "account": index, "mailbox": mailbox,
+                "sender": mail.sender, "address": mail.address, "subject": mail.subject,
+                "summary": verdict.summary, "reason": verdict.reason, "draft": "",
+            })
+        self._note("held", verdict.reason, mailbox, mail.sender, mail.subject)
+
+    def _wrote(self, address: str) -> None:
+        with self._lock:
+            wrote = self.state["wrote"]
+            wrote[address.lower()] = int(self.clock())
+            for old in sorted(wrote, key=wrote.get)[:-MAX_SEEN]:
+                del wrote[old]
 
     def _handle(self, index: int, mailbox: str, row) -> None:
         self._set_busy(f"Reading a mail in {mailbox}")
@@ -290,11 +395,7 @@ class Autopilot:
             self._leave()
             return self._note("left", "Your own message, nothing to answer.", mailbox, mail.sender, mail.subject)
         if mail.address:
-            with self._lock:
-                wrote = self.state["wrote"]
-                wrote[mail.address.lower()] = int(self.clock())
-                for address in sorted(wrote, key=wrote.get)[:-MAX_SEEN]:
-                    del wrote[address]
+            self._wrote(mail.address)
         self._set_busy(f"Thinking about a mail from {mail.sender or mail.address}")
         decision = brain.decide(mail, self.profile(), self.ask)
         if self._try_again(row.key, decision):
@@ -330,11 +431,12 @@ class Autopilot:
             })
         self._note("held", decision.reason, mailbox, mail.sender, mail.subject)
 
-    def _try_again(self, key: str, decision) -> bool:
+    def _try_again(self, key: str, decision, seen: str = "seen", tries: str = "tries") -> bool:
         """True when this mail was not judged and gets another look at the next check. It is then
-        forgotten as seen, so the next check opens it again; after MAX_TRIES looks it is kept instead."""
+        forgotten as seen, so the next check opens it again; after MAX_TRIES looks it is kept instead.
+        The tidy pass keeps its own two lists, named by seen and tries."""
         with self._lock:
-            tries = self.state["tries"]
+            seen, tries = self.state[seen], self.state[tries]
             if not decision.retry:
                 tries.pop(key, None)
                 return False
@@ -344,7 +446,7 @@ class Autopilot:
             tries[key] = count  # put back last, so the oldest entries are the first to go
             for old in list(tries)[:-MAX_TRIED]:
                 del tries[old]
-            self.state["seen"].pop(key, None)
+            seen.pop(key, None)
             return True
 
     def _leave(self) -> None:

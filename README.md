@@ -164,6 +164,31 @@ A mail it could not judge, because the model did not answer or Gmail's page did 
 address, is read again at the next look, three times in all, before it is kept for you with that
 reason. The Autopilot page shows each of those looks as *Trying again*.
 
+### Tidying the rest of the inbox
+
+The steps above look only at new mail from people in the Primary tab. The rest of the unread inbox
+piles up beside it: reports your own programs mail you, no-reply senders, the other tabs, mail older
+than two days. Autopilot can keep that tidy too, so that what is still unread is what needs you.
+It is off until you ask Titip once, on the PC:
+
+```
+curl -X POST http://127.0.0.1:47780/api/auto -H "X-Titip: 1" -H "Content-Type: application/json" -d "{\"command\": \"tidy\", \"on\": true}"
+```
+
+After each look for new mail it then reads up to three of those other mails and asks the model one
+thing: do you have to do something yourself because of it?
+
+- **No**: the mail stays read. The Autopilot page lists it as *Left alone*, with the reason.
+- **Yes**, or the model is not sure: the mail is marked unread again and listed under
+  *Waiting for you*, with one line on what it asks of you and no draft.
+- **No usable answer from the model**: the mail is marked unread again and read at the next look,
+  three times in all, then kept for you. A mail is never marked read because something failed.
+
+Tidying answers nobody: these mails get no reply, whatever they say. It does not open the mail that
+was unread when you switched it on, nor the mail Autopilot already keeps for you. A mail you mark
+unread yourself is read again at the next look, unless it is one that tidying keeps for you.
+`"on": false` switches it off again.
+
 The sender is always whoever wrote the last message of the thread. Gmail shows only the name of
 somebody you have written to before, a recruiter answering your application for one. Autopilot then
 opens that message's own *Show details*, reads the address from its *from:* line and closes it again.
@@ -174,6 +199,7 @@ What it can never do is fixed in code, not in a prompt:
 - send more than 8 answers a day per mailbox, or two to one conversation within 12 hours
 - forward or delete mail, follow a link, open an attachment
 - touch the mail that was already unread when you switched it on
+- answer a mail it only tidies
 
 Choose **Show me first** and nothing leaves without you. Your own answering rules go in
 `autopilot_profile.md` in Titip's folder (`~/.titip`); without it a careful default is used.
@@ -284,7 +310,7 @@ last sealed state from the relay, which costs one request and asks the PC nothin
 
 A request that gets no reply is made again for a few seconds before any of this is shown, and one
 that hangs for 10 seconds is dropped and made again: a phone that just woke up often hands the page
-a dead connection first. Under the list the page names its version (`Titip 0.16.1`). A Home Screen
+a dead connection first. Under the list the page names its version (`Titip 0.17.0`). A Home Screen
 icon that has been open for more than 12 hours reloads itself the next time you come back to it,
 so it does not keep running an old page. The page for any network keeps its own files on the
 phone (the page, never mail), so its icon opens without a connection too and says that the phone
