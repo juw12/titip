@@ -27,8 +27,10 @@ unread inbox, which the answer pass never lists: mail your own programs send you
 the other tabs, older mail. It reads up to MAX_TIDY_PER_CHECK of those per check, answers none of
 them and asks the model one thing: do you have to do something yourself? If so the mail is marked
 unread again and listed under "Waiting for you", without a draft. If not it stays read. So what is
-still unread in the inbox is what needs you. Mail that was unread when tidying was switched on is
-not opened.
+still unread in the inbox is what needs you. It lists only mail that arrived after tidying was
+switched on ("tidySince"), so what was unread before is never opened. Of a notice it keeps for you
+that arrives again word for word, only the newest copy stays unread: the older ones are opened and
+stay read.
 """
 
 from __future__ import annotations
@@ -56,6 +58,11 @@ MODES = ("auto", "review")  # review: every answer waits for you
 # Your own notes to yourself and no-reply senders are never opened: there is nobody to answer.
 UNREAD_QUERY = "in:inbox is:unread category:primary newer_than:2d -from:me -from:noreply -from:no-reply"
 TIDY_QUERY = "in:inbox is:unread"  # the tidy pass: everything unread, less what the answer pass lists
+
+
+def tidy_query(since: int) -> str:
+    """Unread mail that arrived after that moment (Gmail's search takes seconds since 1970)."""
+    return f"{TIDY_QUERY} after:{int(since)}"
 MAX_TIDY_PER_CHECK = 3
 
 
@@ -95,7 +102,7 @@ class Autopilot:
         state = {
             "on": False, "mode": "auto", "accounts": [0], "seen": {}, "held": [], "events": [],
             "sent": {}, "answered": {}, "lastCheck": 0, "mailboxes": {}, "started": {}, "tries": {},
-            "leftRead": False, "wrote": {}, "tidy": False, "tidyStarted": {}, "tidied": {}, "tidyTries": {},
+            "leftRead": False, "wrote": {}, "tidy": False, "tidySince": 0, "tidied": {}, "tidyTries": {},
         }
         try:
             saved = json.loads(self.path.read_text(encoding="utf-8"))
@@ -194,9 +201,10 @@ class Autopilot:
         elif name == "tidy" and isinstance(details.get("on"), bool):
             with self._lock:
                 self.state["tidy"] = details["on"]
-                self.state["tidyStarted"] = {}  # what is unread at the next look was there before: it stays yours
-            self._note("switch", "The rest of the unread inbox is tidied: what needs nothing from you stays read."
-                       if details["on"] else "The rest of the unread inbox is left as it is.")
+                self._tidy_from_now()
+            self._note("switch", "The rest of the unread inbox is tidied from now on: mail that needs nothing from you "
+                       "stays read. What is unread now is left as it is." if details["on"]
+                       else "The rest of the unread inbox is left as it is.")
         elif name == "drop":
             item = self._take(str(details.get("id", "")))
             if item:
@@ -309,33 +317,47 @@ class Autopilot:
         name = self.state["mailboxes"].get(str(index), f"Gmail account {index + 1}")
         self._set_busy(f"Tidying {name}")
 
+        if not self.state["tidySince"]:  # switched on by a version that kept no moment: from now
+            with self._lock:
+                self._tidy_from_now()
+        query = tidy_query(self.state["tidySince"])
+
         def waiting() -> list:
-            # not the answer pass's mail (listed now, or handled before), and not what tidying already kept for you
-            skip = answering | set(self.state["seen"]) | set(self.state["tidied"])
-            return [row for row in self.source.unread() if row.key not in skip]
+            """(row, it is an older copy) of the mails to open, in Gmail's order: the newest first.
+
+            Not the answer pass's mail (listed now, or handled before). A mail tidying keeps for you
+            stays unread; the same row text further down is an older copy of it, and those are opened."""
+            skip = answering | set(self.state["seen"])
+            kept, found = set(), []
+            for row in self.source.unread():
+                if row.key in skip:
+                    continue
+                if row.key not in self.state["tidied"]:
+                    found.append((row, False))
+                elif row.key in kept:
+                    found.append((row, True))
+                kept.add(row.key)
+            return found
 
         try:
-            mailbox = self.source.open(index, TIDY_QUERY)
+            mailbox = self.source.open(index, query)
             rows = waiting()
-            if str(index) not in self.state["tidyStarted"]:
-                # As with answering: what was unread when tidying was switched on stays yours, unopened.
-                with self._lock:
-                    self.state["tidyStarted"][str(index)] = int(self.clock())
-                    for row in rows:
-                        self._kept_by_tidy(row.key)
-                there = f"{len(rows)} other unread mails were" if len(rows) != 1 else "1 other unread mail was"
-                self._note("left", f"Tidying {mailbox} from now on. {there} already there and left for you, unopened.", mailbox)
-                return
             for position in range(min(len(rows), MAX_TIDY_PER_CHECK)):
                 if position:  # the list was left to read a mail: open it again and find the row by its text
-                    self.source.open(index, TIDY_QUERY)
-                    current = {row.key: row for row in waiting()}
-                    row = current.get(rows[position].key)
+                    self.source.open(index, query)
+                    current = {(row.key, older): row for row, older in reversed(waiting())}
+                    row, older = current.get((rows[position][0].key, rows[position][1])), rows[position][1]
                     if row is None:
                         continue
                 else:
-                    row = rows[0]
-                self._tidy(index, mailbox, row)
+                    row, older = rows[0]
+                if older:
+                    self._set_busy(f"Reading a mail in {mailbox}")
+                    mail = self.source.read(row, mailbox)
+                    self._note("left", "A newer copy of this mail waits for you, so this older one stays read.",
+                               mailbox, mail.sender, mail.subject)
+                else:
+                    self._tidy(index, mailbox, row)
         except SourceError as error:
             self._note("error", str(error), name)
         finally:
@@ -343,6 +365,12 @@ class Autopilot:
                 self.source.close()
             except Exception:
                 pass
+
+    def _tidy_from_now(self) -> None:
+        """Tidying starts over: only mail that arrives from now on is listed. Call with the lock held."""
+        self.state["tidySince"] = int(self.clock())
+        self.state["tidied"] = {}
+        self.state["tidyTries"] = {}
 
     def _kept_by_tidy(self, key: str) -> None:
         """Remembers a mail the tidy pass leaves unread, so it is not opened again. Call with the lock held."""
