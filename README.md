@@ -314,7 +314,7 @@ last sealed state from the relay, which costs one request and asks the PC nothin
 
 A request that gets no reply is made again for a few seconds before any of this is shown, and one
 that hangs for 10 seconds is dropped and made again: a phone that just woke up often hands the page
-a dead connection first. Under the list the page names its version (`Titip 0.17.1`). A Home Screen
+a dead connection first. Under the list the page names its version (`Titip 0.17.2`). A Home Screen
 icon that has been open for more than 12 hours reloads itself the next time you come back to it,
 so it does not keep running an old page. The page for any network keeps its own files on the
 phone (the page, never mail), so its icon opens without a connection too and says that the phone
@@ -339,6 +339,12 @@ Titip and everything it starts (git, the trial start, the new version) run at no
 when a tool on the PC has put Titip itself down to a lower one. Windows passes a lowered priority on
 to whatever a program starts, and on a busy PC a new version started that way would not come up in
 time.
+
+The Chrome that Autopilot reads Gmail in gets the same care. A Chrome that was started at a lower
+priority keeps it for its network and storage parts, and on a full PC Gmail then never finishes
+loading. So at every look Titip puts that Chrome and those parts back to normal (never higher), and
+starts Chrome at normal priority when it has to start it. Measured on a PC at 100 % processor load:
+a look that had not finished in 7 minutes took 10 seconds.
 
 ## What you need
 
@@ -649,6 +655,9 @@ Titip opens a door from your network to your mailbox. Read this first.
 - A narrow Chrome window appears at the screen edge for a few seconds per look. Now and then it takes
   the keyboard for a moment and gives it back.
 - Through the relay, an Autopilot button you press reaches the PC within about a minute.
+- Autopilot writes what it did to `autopilot.json`. If another program holds that file for a moment
+  (a virus scanner, a backup), Titip tries again for a few seconds, and a round that still cannot
+  write it is skipped. The looks go on.
 - The model can misjudge a mail. The rules above hold whatever it says, and Show me first removes the risk.
 
 ## Develop

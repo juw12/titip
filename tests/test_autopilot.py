@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from titip import autopilot, brain
 from titip.autopilot import Autopilot, SourceError
@@ -319,6 +320,49 @@ class Loop(unittest.TestCase):
         self.assertEqual(len(again.snapshot()["held"]), 1)
         again.check()
         self.assertEqual(len(again.snapshot()["held"]), 1)  # not read a second time
+
+    def test_a_state_file_another_program_holds_is_saved_a_moment_later(self):
+        real, refused, waits = Path.replace, [], []
+
+        def replace(path, target):  # Windows, while a virus scanner or a reader has the file open
+            if len(refused) < 2:
+                refused.append(target)
+                raise PermissionError(13, "Access is denied")
+            return real(path, target)
+
+        with mock.patch.object(Path, "replace", replace), mock.patch.object(autopilot.time, "sleep", waits.append):
+            self.pilot.command("mode", mode="review")
+        self.assertEqual((len(refused), waits), (2, [autopilot.SAVE_PAUSE_S] * 2))
+        self.assertEqual(self.make(answer()).state["mode"], "review")
+
+    def test_a_file_that_stays_held_is_reported_and_not_tried_for_ever(self):
+        waits = []
+
+        def replace(path, target):
+            raise PermissionError(13, "Access is denied")
+
+        with mock.patch.object(Path, "replace", replace), mock.patch.object(autopilot.time, "sleep", waits.append):
+            with self.assertRaises(PermissionError):
+                self.pilot.command("mode", mode="review")
+        self.assertEqual(len(waits), autopilot.SAVE_TRIES - 1)
+
+    def test_a_round_that_cannot_even_write_its_note_does_not_end_the_looks(self):
+        rounds = []
+
+        def refused():  # the look fails, and so does the save of the note that says so
+            raise PermissionError(13, "Access is denied")
+
+        def check():
+            rounds.append(len(rounds))
+            if len(rounds) == 2:
+                self.pilot.stop()
+            refused()
+
+        self.pilot.check, self.pilot._save = check, refused
+        self.pilot.command("check")  # a second one behind the look that switching on asked for
+        self.pilot._run()  # 0.17.1: the first refusal ended the thread, and no mail was looked at until a restart
+        self.assertEqual(rounds, [0, 1])
+        self.assertEqual(self.pilot.state["events"][-1]["text"], "Stopped this round: PermissionError.")
 
     def test_a_mail_seen_by_an_older_titip_is_not_opened_again(self):
         before = "Mira Voss , The drawing , has attachment, 18 Nov , Dear Juwen, see the file"

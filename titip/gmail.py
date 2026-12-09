@@ -46,6 +46,7 @@ MAIL_WAIT_S = 40
 SENT_WAIT_S = 30
 EDGE_STRIP_PX = 8
 MUTEX = "ReachPilotChromeMail"  # shared with ReachPilot: one hidden Gmail window at a time on this PC
+NORMAL_PRIORITY, LOWERED_PRIORITIES = 0x20, (0x40, 0x4000)  # Windows: normal; idle and below normal
 
 # UI Automation control types and patterns
 BUTTON, EDIT, LINK, LISTITEM, TEXT, ROW, DOCUMENT = 50000, 50004, 50005, 50007, 50020, 50029, 50030
@@ -114,6 +115,23 @@ def results_state(row_count: int, cell_names) -> str:
     if any(NO_RESULTS.search(name) for name in cell_names):
         return "empty"
     return "loading"
+
+
+def process_kind(arguments) -> str:
+    """What a process of Chrome is, from its command line: "browser" for Chrome itself, else its --type."""
+    return next((argument[7:] for argument in arguments if argument.startswith("--type=")), "browser")
+
+
+def held_back(processes) -> list[int]:
+    """Of a Chrome's processes [(id, kind, priority class)], the ids to put back to normal priority.
+
+    A tool that slows background programs, or a start by a program that was slowed itself, leaves Chrome
+    below normal, and Windows hands that on to the services Chrome starts (network, storage). On a PC whose
+    processor is full those get no turn, and Gmail stays on its loading page for as long as anyone waits.
+    A renderer is left alone: Chrome itself puts the page of a tab nobody looks at on idle, and takes that
+    back when the tab is shown."""
+    return [process_id for process_id, kind, priority in processes
+            if kind not in ("renderer", "crashpad-handler") and priority in LOWERED_PRIORITIES]
 
 
 def edge_place(monitors, strip: int = EDGE_STRIP_PX) -> tuple[int, int]:
@@ -266,7 +284,8 @@ class _Window:
         quiet.dwFlags = subprocess.STARTF_USESHOWWINDOW
         quiet.wShowWindow = self.con.SW_SHOWNOACTIVATE
         launched = time.time()
-        subprocess.Popen([str(chrome), *CHROME_ARGS, "--new-window", url], startupinfo=quiet)
+        # At normal priority, whatever this program was put down to: Windows hands a lowered one on.
+        subprocess.Popen([str(chrome), *CHROME_ARGS, "--new-window", url], startupinfo=quiet, creationflags=NORMAL_PRIORITY)
         deadline = time.monotonic() + WINDOW_WAIT_S
         while time.monotonic() < deadline and self.handle is None:
             time.sleep(0.2)
@@ -279,8 +298,34 @@ class _Window:
                 before.add(handle)  # a robot's own browser: never moved, never closed
         if self.handle is None:
             raise SourceError("Chrome did not open a Gmail window. Is the PC unlocked?")
+        self.lift()
         self.choose_place(launched)
         self.park()
+
+    def lift(self) -> list[int]:
+        """Puts the Chrome of this window back to normal priority where something lowered it (held_back).
+        Never higher than normal. -> the ids of the processes it changed."""
+        try:
+            import psutil
+
+            _, process_id = self.process.GetWindowThreadProcessId(self.handle)
+            browser = psutil.Process(process_id)
+            found = {}
+            for process in (browser, *browser.children(recursive=True)):
+                try:
+                    found[process.pid] = (process, process_kind(process.cmdline()), int(process.nice()))
+                except Exception:
+                    continue  # ended meanwhile, or not ours to ask
+            changed = []
+            for process_id in held_back([(key, kind, priority) for key, (_, kind, priority) in found.items()]):
+                try:
+                    found[process_id][0].nice(NORMAL_PRIORITY)
+                    changed.append(process_id)
+                except Exception:
+                    continue
+            return changed
+        except Exception:
+            return []  # a courtesy to a full PC; reading goes on
 
     def normal_chrome(self, handle) -> bool:
         """False for a Chrome that a robot runs with a profile of its own (Playwright and the like)."""
