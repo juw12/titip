@@ -54,6 +54,9 @@ MAX_EVENTS = 150
 MAX_SEEN = 2000
 MAX_TRIES = 3  # looks at one mail that could not be judged, before it is kept for the owner
 MAX_TRIED = 200  # mails remembered as "being tried again"; the oldest are forgotten first
+# Windows refuses to replace a file that another program holds open for a moment (a virus scanner,
+# a backup, a program that reads the state). The save is tried again for this long before it gives up.
+SAVE_TRIES, SAVE_PAUSE_S = 12, 0.25
 MODES = ("auto", "review")  # review: every answer waits for you
 # Your own notes to yourself and no-reply senders are never opened: there is nobody to answer.
 UNREAD_QUERY = "in:inbox is:unread category:primary newer_than:2d -from:me -from:noreply -from:no-reply"
@@ -121,8 +124,16 @@ class Autopilot:
     def _save(self) -> None:
         self.home.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(self.state, ensure_ascii=False, indent=1), encoding="utf-8")
-        temporary.replace(self.path)
+        text = json.dumps(self.state, ensure_ascii=False, indent=1)
+        for attempt in range(SAVE_TRIES):
+            try:
+                temporary.write_text(text, encoding="utf-8")
+                temporary.replace(self.path)
+                return
+            except PermissionError:  # held by another program right now (SAVE_TRIES)
+                if attempt == SAVE_TRIES - 1:
+                    raise
+                time.sleep(SAVE_PAUSE_S)
 
     def _changed(self) -> None:
         with self._lock:
@@ -254,7 +265,10 @@ class Autopilot:
                 elif name == "check" or (self.state["on"] and self.clock() - self.state["lastCheck"] >= self.interval):
                     self.check()
             except Exception as error:  # one bad mail or a closed browser must not end the thread
-                self._note("error", f"Stopped this round: {type(error).__name__}.")
+                try:
+                    self._note("error", f"Stopped this round: {type(error).__name__}.")
+                except Exception:
+                    pass  # the note could not be saved either (it is on the page): the next round still runs
             finally:
                 self._set_busy("")
 

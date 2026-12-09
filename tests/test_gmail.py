@@ -49,6 +49,18 @@ class Helpers(unittest.TestCase):
         self.assertEqual(gmail.results_state(0, ["No messages matched your search. Try using search options"]), "empty")
         self.assertEqual(gmail.results_state(0, ["Loading"]), "loading")
 
+    def test_a_chrome_that_was_put_below_normal_priority_is_put_back(self):
+        normal, idle, below, above = 0x20, 0x40, 0x4000, 0x8000
+        self.assertEqual(gmail.process_kind(["chrome.exe", "--profile-directory=Default"]), "browser")
+        self.assertEqual(gmail.process_kind(["chrome.exe", "--type=utility", "--utility-sub-type=network.mojom.NetworkService"]), "utility")
+        # as it was found on a PC whose processor was full: Chrome itself and its services below normal
+        chrome = [(1, "browser", below), (2, "utility", below), (3, "utility", below), (4, "gpu-process", above),
+                  (5, "renderer", idle), (6, "renderer", normal), (7, "crashpad-handler", below)]
+        self.assertEqual(gmail.held_back(chrome), [1, 2, 3])
+        # a renderer is Chrome's own to slow down and wake up; nothing is ever raised above normal
+        self.assertEqual(gmail.held_back([(1, "browser", normal), (4, "gpu-process", above), (5, "renderer", idle)]), [])
+        self.assertEqual((gmail.NORMAL_PRIORITY, gmail.LOWERED_PRIORITIES), (normal, (idle, below)))
+
     def test_the_window_strip_sits_on_the_right_most_screen(self):
         self.assertEqual(gmail.edge_place([(0, 0, 1920, 1080), (1920, -200, 4480, 1240)]), (4472, -80))
 
