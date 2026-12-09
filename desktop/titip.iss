@@ -18,7 +18,7 @@
 #endif
 
 [Setup]
-AppId={{E81247BA-698B-569E-A6DE-E1E1C366EEFB}
+AppId={{D9C2B110-7225-552B-94B3-5804C06C8863}
 AppName=Titip
 AppVersion={#AppVersion}
 AppVerName=Titip {#AppVersion}
