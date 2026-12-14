@@ -40,6 +40,10 @@ CHROME_PATHS = (
 # Chrome stops loading a window that is fully covered. The flag only counts when this launch starts
 # Chrome; when Chrome is already open the window is kept as a strip at the screen edge instead.
 CHROME_ARGS = ("--profile-directory=Default", "--disable-features=CalculateNativeWinOcclusion")
+# The window is never seen: it starts minimized, then is shown with nothing drawn (see unseen_style).
+# Hiding or minimizing it for good would not do: such a page has no accessibility tree to read.
+START_MINIMIZED = 7  # Windows SW_SHOWMINNOACTIVE: minimized, and the keyboard stays where it is
+LAYERED, CLICK_THROUGH, NO_TASKBAR_BUTTON, NO_KEYBOARD = 0x80000, 0x20, 0x80, 0x8000000  # extended window styles
 WINDOW_WAIT_S = 90  # a cold Chrome start on a busy PC can take a minute
 ROWS_WAIT_S = 120
 MAIL_WAIT_S = 40
@@ -132,6 +136,13 @@ def held_back(processes) -> list[int]:
     back when the tab is shown."""
     return [process_id for process_id, kind, priority in processes
             if kind not in ("renderer", "crashpad-handler") and priority in LOWERED_PRIORITIES]
+
+
+def unseen_style(style: int) -> int:
+    """The extended style of a window that is open and can be read, but that you never meet: it draws
+    nothing (layered, to be given no opacity), lets a click through to what is under it, has no button
+    on the taskbar and no place in Alt+Tab, and does not take the keyboard when the page is pressed."""
+    return style | LAYERED | CLICK_THROUGH | NO_TASKBAR_BUTTON | NO_KEYBOARD
 
 
 def edge_place(monitors, strip: int = EDGE_STRIP_PX) -> tuple[int, int]:
@@ -282,7 +293,7 @@ class _Window:
         self.foreground = self.gui.GetForegroundWindow()
         quiet = subprocess.STARTUPINFO()
         quiet.dwFlags = subprocess.STARTF_USESHOWWINDOW
-        quiet.wShowWindow = self.con.SW_SHOWNOACTIVATE
+        quiet.wShowWindow = START_MINIMIZED  # counts when this launch starts Chrome, like the flag
         launched = time.time()
         # At normal priority, whatever this program was put down to: Windows hands a lowered one on.
         subprocess.Popen([str(chrome), *CHROME_ARGS, "--new-window", url], startupinfo=quiet, creationflags=NORMAL_PRIORITY)
@@ -298,9 +309,29 @@ class _Window:
                 before.add(handle)  # a robot's own browser: never moved, never closed
         if self.handle is None:
             raise SourceError("Chrome did not open a Gmail window. Is the PC unlocked?")
+        self.unseen()
         self.lift()
         self.choose_place(launched)
         self.park()
+
+    def unseen(self) -> bool:
+        """Stops the window from being drawn, clicked, listed on the taskbar or given the keyboard, and
+        shows it (it started minimized). -> False when Windows refused: the window then works as a
+        visible one, as it did before."""
+        done = False
+        try:
+            style = self.gui.GetWindowLong(self.handle, self.con.GWL_EXSTYLE)
+            self.gui.ShowWindow(self.handle, self.con.SW_HIDE)  # the taskbar reads the style when a window is shown
+            self.gui.SetWindowLong(self.handle, self.con.GWL_EXSTYLE, unseen_style(style))
+            self.gui.SetLayeredWindowAttributes(self.handle, 0, 0, self.con.LWA_ALPHA)
+            done = True
+        except Exception:
+            pass  # a courtesy; reading goes on
+        try:
+            self.gui.ShowWindow(self.handle, self.con.SW_SHOWNOACTIVATE)
+        except Exception:
+            pass
+        return done
 
     def lift(self) -> list[int]:
         """Puts the Chrome of this window back to normal priority where something lowered it (held_back).
