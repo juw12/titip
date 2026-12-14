@@ -212,8 +212,11 @@ Who wrote is written down too: `autopilot.json` in the same folder keeps, under 
 each sender whose mail Autopilot read and the time of the last one, whatever it did with the mail.
 Another program on the same PC can read that to tell that somebody answered.
 
-How it works: Titip opens a narrow Chrome window at the edge of the screen, reads the mail through
-Windows' accessibility interface and closes the window. It stores no Google password and uses no Google API.
+How it works: Titip opens a Chrome window that you do not see, reads the mail through Windows'
+accessibility interface and closes the window. The window starts minimized and is then shown with
+nothing drawn: it lets a click through to what is under it, has no button on the taskbar and does
+not take the keyboard. (A hidden or minimized page cannot be read, so it is open, only never drawn.)
+It stores no Google password and uses no Google API.
 The text of a mail is given to [OpenCode](https://opencode.ai) on your PC with every tool switched
 off, so the model you run there reads it. If that model is a hosted one, the mail text goes to that host.
 
@@ -314,7 +317,7 @@ last sealed state from the relay, which costs one request and asks the PC nothin
 
 A request that gets no reply is made again for a few seconds before any of this is shown, and one
 that hangs for 10 seconds is dropped and made again: a phone that just woke up often hands the page
-a dead connection first. Under the list the page names its version (`Titip 0.17.2`). A Home Screen
+a dead connection first. Under the list the page names its version (`Titip 0.17.3`). A Home Screen
 icon that has been open for more than 12 hours reloads itself the next time you come back to it,
 so it does not keep running an old page. The page for any network keeps its own files on the
 phone (the page, never mail), so its icon opens without a connection too and says that the phone
@@ -652,8 +655,10 @@ Titip opens a door from your network to your mailbox. Read this first.
 - Windows and Chrome only. The PC must be on, unlocked and signed in to Gmail in Chrome's first profile.
 - English Gmail. It finds Reply, Send and Mark as unread by their names.
 - It reads the Primary tab only, at most 3 new mails per look, and nothing older than 2 days.
-- A narrow Chrome window appears at the screen edge for a few seconds per look. Now and then it takes
-  the keyboard for a moment and gives it back.
+- The Chrome window of a look is not drawn when the look starts Chrome. When your own Chrome is
+  already open, its new window can show for a moment before Titip finds it and stops it being drawn
+  (not yet measured). When Chrome asks "Leave site?" as the window closes, that question can be
+  seen until Titip answers it.
 - Through the relay, an Autopilot button you press reaches the PC within about a minute.
 - Autopilot writes what it did to `autopilot.json`. If another program holds that file for a moment
   (a virus scanner, a backup), Titip tries again for a few seconds, and a round that still cannot

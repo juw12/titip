@@ -64,6 +64,11 @@ class Helpers(unittest.TestCase):
     def test_the_window_strip_sits_on_the_right_most_screen(self):
         self.assertEqual(gmail.edge_place([(0, 0, 1920, 1080), (1920, -200, 4480, 1240)]), (4472, -80))
 
+    def test_the_gmail_window_is_asked_to_start_minimized_and_then_never_drawn(self):
+        layered, click_through, no_taskbar_button, no_keyboard = 0x80000, 0x20, 0x80, 0x8000000
+        self.assertEqual(gmail.START_MINIMIZED, 7)  # Windows SW_SHOWMINNOACTIVE
+        self.assertEqual(gmail.unseen_style(0x100), 0x100 | layered | click_through | no_taskbar_button | no_keyboard)
+
     def test_subject_and_sender_come_from_what_the_page_shows(self):
         title = "Your template - nadia@mail.example - Gmail - Google Chrome"
         self.assertEqual(gmail.subject_from_title(title, "nadia@mail.example"), "Your template")
@@ -347,6 +352,51 @@ class FakeWindow(gmail._Window):
         if leave:
             self.gui.open = False
         return True
+
+
+class FakeDesktop:
+    """Just enough of win32gui and win32con for unseen(): it writes down what was asked, in order."""
+
+    GWL_EXSTYLE, SW_HIDE, SW_SHOWNOACTIVATE, LWA_ALPHA = -20, 0, 4, 2
+
+    def __init__(self, refuses=False):
+        self.refuses, self.asked = refuses, []
+
+    def GetWindowLong(self, handle, which):
+        if self.refuses:
+            raise OSError("Access is denied.")
+        return 0x100
+
+    def ShowWindow(self, handle, how):
+        self.asked.append(("show", how))
+
+    def SetWindowLong(self, handle, which, style):
+        self.asked.append(("style", style))
+
+    def SetLayeredWindowAttributes(self, handle, colour, opacity, how):
+        self.asked.append(("opacity", opacity, how))
+
+
+class Unseen(unittest.TestCase):
+    """The Gmail window is open so that it can be read, and it is never drawn."""
+
+    def window(self, refuses=False):
+        window = gmail._Window.__new__(gmail._Window)  # no browser, no UI Automation
+        window.gui = window.con = FakeDesktop(refuses)
+        window.handle = 7
+        return window
+
+    def test_it_is_hidden_while_it_changes_and_shown_with_no_opacity(self):
+        window = self.window()
+        self.assertTrue(window.unseen())
+        hide, show_without_keyboard, by_opacity = 0, 4, 2
+        self.assertEqual(window.gui.asked, [("show", hide), ("style", gmail.unseen_style(0x100)),
+                                            ("opacity", 0, by_opacity), ("show", show_without_keyboard)])
+
+    def test_a_window_that_refuses_is_still_shown_so_that_it_can_be_read(self):
+        window = self.window(refuses=True)
+        self.assertFalse(window.unseen())
+        self.assertEqual(window.gui.asked, [("show", 4)])
 
 
 class Closing(unittest.TestCase):
