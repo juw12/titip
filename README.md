@@ -164,6 +164,12 @@ A mail it could not judge, because the model did not answer or Gmail's page did 
 address, is read again at the next look, three times in all, before it is kept for you with that
 reason. The Autopilot page shows each of those looks as *Trying again*.
 
+### Routine mail
+
+Put a file `autopilot_quiet.txt` in Titip's folder with one Gmail search a line (`#` for a remark). Unread inbox
+mail one of them finds, however old, is opened and stays read before anything else is looked at. Nobody is
+answered and no model is asked. Without the file nothing of this happens.
+
 ### Tidying the rest of the inbox
 
 The steps above look only at new mail from people in the Primary tab. The rest of the unread inbox
@@ -317,7 +323,7 @@ last sealed state from the relay, which costs one request and asks the PC nothin
 
 A request that gets no reply is made again for a few seconds before any of this is shown, and one
 that hangs for 10 seconds is dropped and made again: a phone that just woke up often hands the page
-a dead connection first. Under the list the page names its version (`Titip 0.17.3`). A Home Screen
+a dead connection first. Under the list the page names its version (`Titip 0.17.4`). A Home Screen
 icon that has been open for more than 12 hours reloads itself the next time you come back to it,
 so it does not keep running an old page. The page for any network keeps its own files on the
 phone (the page, never mail), so its icon opens without a connection too and says that the phone

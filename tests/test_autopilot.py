@@ -446,6 +446,32 @@ class WholeBox(Box):
         return super().keep_unread()
 
 
+class QuietBox(WholeBox):
+    """Finds the rest of the mail by words of its subject too, as the quiet pass asks."""
+
+    def __init__(self, clock, stuck=False):
+        super().__init__(clock)
+        self.stuck = stuck
+
+    def open(self, account, query):
+        words = query[len(autopilot.TIDY_QUERY):].strip()
+        if not query.startswith(autopilot.TIDY_QUERY) or words.startswith("after:") or query == autopilot.UNREAD_QUERY:
+            return super().open(account, query)
+        self.rows = []
+        for entry in self.other:
+            if not entry["read"] and words.strip("()") in entry["mail"].subject:
+                row = Row(entry["key"])
+                row.entry = entry
+                self.rows.append(row)
+        return self.address
+
+    def read(self, row, mailbox):
+        mail = super().read(row, mailbox)
+        if self.stuck:
+            self.entry["read"] = False
+        return mail
+
+
 class Tidy(unittest.TestCase):
     """The tidy pass: the unread mail the answer pass never lists. Read, never answered."""
 
@@ -479,6 +505,36 @@ class Tidy(unittest.TestCase):
 
     def tidy_looks(self, box=None):
         return [query for query in (box or self.box).opened if query.startswith(autopilot.TIDY_QUERY + " after:")]
+
+    def test_routine_mail_is_read_whatever_its_age_without_the_model_and_leaves_the_waiting_list(self):
+        box = QuietBox(lambda: self.now)
+        box.put_other("invite", "Hub", "no-reply@hub.example", "Nadia invited you", "Accept or decline")
+        with tempfile.TemporaryDirectory() as home:
+            pilot = self.make(home, box)
+            pilot.command("switch", on=True)
+            pilot.command("tidy", on=True)
+            pilot.check()
+            self.assertEqual((box.was_read, pilot.state["unread"]), ([], []))  # without the file there is no quiet pass
+            pilot.state["held"].append({"id": "1", "mailbox": box.address, "address": box.address, "subject": "Daily digest"})
+            pilot.state["held"].append({"id": "2", "mailbox": box.address, "address": "tomas@lind.example", "subject": "A question"})
+            box.put_other("digest", "Nadia", box.address, "Daily digest", "Nine jobs ran")
+            box.put_other("person", "Tomas", "tomas@lind.example", "A question", "Can you call me?")
+            (Path(home) / "autopilot_quiet.txt").write_text("# my own reports\nDaily digest\n\ninvited you\n", encoding="utf-8")
+            asked = len(self.sorted)
+            pilot._quiet_mailbox(0, pilot.quiet_searches())
+            self.assertEqual((box.was_read, len(self.sorted)), (["digest", "invite"], asked))
+            self.assertEqual([item["id"] for item in pilot.state["held"]], ["2"])
+            self.assertEqual(box.sent, [])
+            pilot._list_unread(0)
+            self.assertEqual(pilot.state["unread"], ["unread, person"])
+
+    def test_routine_mail_that_does_not_stay_read_ends_the_pass(self):
+        box = QuietBox(lambda: self.now, stuck=True)
+        box.put_other("digest", "Nadia", box.address, "Daily digest", "Nine jobs ran")
+        with tempfile.TemporaryDirectory() as home:
+            pilot = self.make(home, box)
+            pilot._quiet_mailbox(0, ["Daily digest"])
+            self.assertEqual(box.was_read, ["digest"])
 
     def test_it_is_off_until_you_ask(self):
         box = WholeBox(lambda: self.now)

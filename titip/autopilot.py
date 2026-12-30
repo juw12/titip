@@ -31,6 +31,11 @@ still unread in the inbox is what needs you. It lists only mail that arrived aft
 switched on ("tidySince"), so what was unread before is never opened. Of a notice it keeps for you
 that arrives again word for word, only the newest copy stays unread: the older ones are opened and
 stay read.
+
+The quiet pass (only with a file <home>/autopilot_quiet.txt: one Gmail search a line, # for a remark) comes
+before both. Unread inbox mail one of those searches finds never needs you, however old it is: it is opened,
+stays read, is taken off "Waiting for you", and no model is asked. MAX_QUIET_PER_CHECK a check. After it the
+state says what is still unread in the inbox ("unread": the rows' text).
 """
 
 from __future__ import annotations
@@ -67,6 +72,8 @@ def tidy_query(since: int) -> str:
     """Unread mail that arrived after that moment (Gmail's search takes seconds since 1970)."""
     return f"{TIDY_QUERY} after:{int(since)}"
 MAX_TIDY_PER_CHECK = 3
+MAX_QUIET_PER_CHECK = 15
+MAX_UNREAD_KEPT = 60
 
 
 class SourceError(Exception):
@@ -106,6 +113,7 @@ class Autopilot:
             "on": False, "mode": "auto", "accounts": [0], "seen": {}, "held": [], "events": [],
             "sent": {}, "answered": {}, "lastCheck": 0, "mailboxes": {}, "started": {}, "tries": {},
             "leftRead": False, "wrote": {}, "tidy": False, "tidySince": 0, "tidied": {}, "tidyTries": {},
+            "unread": [],
         }
         try:
             saved = json.loads(self.path.read_text(encoding="utf-8"))
@@ -278,10 +286,15 @@ class Autopilot:
             return
         with self._lock:
             self.state["lastCheck"] = int(self.clock())
+        quiet = self.quiet_searches()
         for index in list(self.state["accounts"]):
+            if quiet and str(index) in self.state["started"]:
+                self._quiet_mailbox(index, quiet)
             answering = self._check_mailbox(index)
             if answering is not None and self.state["tidy"]:
                 self._tidy_mailbox(index, answering)
+            if quiet:
+                self._list_unread(index)
         self._changed()
 
     def _check_mailbox(self, index: int) -> set | None:
@@ -319,6 +332,62 @@ class Autopilot:
         except SourceError as error:
             self._note("error", str(error), name)
             return None
+        finally:
+            try:
+                self.source.close()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------ the quiet pass
+    def quiet_searches(self) -> list[str]:
+        """The owner's Gmail searches for mail that never needs him; [] without the file."""
+        try:
+            lines = (self.home / "autopilot_quiet.txt").read_text(encoding="utf-8-sig").splitlines()
+        except (OSError, ValueError):
+            return []
+        return [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
+
+    def _quiet_mailbox(self, index: int, searches: list[str]) -> None:
+        """Opens the unread mail those searches find, so that it is read. Nothing is answered or judged."""
+        name = self.state["mailboxes"].get(str(index), f"Gmail account {index + 1}")
+        self._set_busy(f"Reading routine mail in {name}")
+        opened, left = 0, MAX_QUIET_PER_CHECK
+        try:
+            for search in searches:
+                query, before = f"{TIDY_QUERY} ({search})", None
+                while left > 0:
+                    mailbox = self.source.open(index, query)
+                    rows = self.source.unread()
+                    if not rows or (rows[0].key, len(rows)) == before:  # none left, or this one does not stay read
+                        break
+                    before, left = (rows[0].key, len(rows)), left - 1
+                    mail = self.source.read(rows[0], mailbox)
+                    opened += 1
+                    with self._lock:
+                        self.state["tidied"].pop(rows[0].key, None)
+                        self.state["held"] = [item for item in self.state["held"] if item.get("sending") or
+                                              item["mailbox"] != mailbox or not mail.subject or
+                                              thread_key(item["address"], item["subject"]) != thread_key(mail.address, mail.subject)]
+                    self.source.close()
+        except SourceError as error:
+            self._note("error", str(error), name)
+        finally:
+            try:
+                self.source.close()
+            except Exception:
+                pass
+        if opened:
+            self._note("left", f"Routine mail that needs nothing from you: {opened} opened, and it stays read.", name)
+
+    def _list_unread(self, index: int) -> None:
+        """Writes down what is still unread in the inbox (the first page), for the state."""
+        try:
+            self.source.open(index, TIDY_QUERY)
+            rows = [row.text for row in self.source.unread()]
+            with self._lock:
+                self.state["unread"] = rows[:MAX_UNREAD_KEPT]
+        except SourceError:
+            pass  # the passes before said so already
         finally:
             try:
                 self.source.close()
