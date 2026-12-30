@@ -53,6 +53,7 @@ MUTEX = "ReachPilotChromeMail"  # shared with ReachPilot: one hidden Gmail windo
 NORMAL_PRIORITY, LOWERED_PRIORITIES = 0x20, (0x40, 0x4000)  # Windows: normal; idle and below normal
 
 # UI Automation control types and patterns
+CHECKBOX, TOGGLE_PATTERN = 50002, 10015
 BUTTON, EDIT, LINK, LISTITEM, TEXT, ROW, DOCUMENT = 50000, 50004, 50005, 50007, 50020, 50029, 50030
 INVOKE_PATTERN, VALUE_PATTERN, TEXT_PATTERN, EXPAND_PATTERN = 10000, 10002, 10014, 10005
 
@@ -60,12 +61,14 @@ OUR_TITLE = re.compile(r"untitled|gmail|mail\.google\.com|sign in|google account
 SIGN_IN_TITLE = re.compile(r"sign in|google accounts", re.I)
 MAILBOX_IN_TITLE = re.compile(r"([\w.+-]+@[\w-]+(?:\.[\w-]+)+) - Gmail")
 NO_RESULTS = re.compile(r"no messages matched your search", re.I)
+NO_MATCHES = re.compile(r"^no matches$", re.I)  # Gmail's own page for it since December 2026: no row in it
 ADDRESS = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 REPLY_BUTTON = re.compile(r"^reply$", re.I)
 SEND_BUTTON = re.compile(r"^send(\s*\W*\(.*\)\W*)?$", re.I)
 DISCARD_BUTTON = re.compile(r"^discard draft", re.I)
 SENT_NOTICE = re.compile(r"^message sent", re.I)
 UNREAD_BUTTON = re.compile(r"^mark as unread", re.I)
+READ_BUTTON = re.compile(r"^mark as read", re.I)
 DETAILS_BUTTON = re.compile(r"^show details$", re.I)
 FROM_HEADER = re.compile(r"^from:?$", re.I)
 DETAILS_WAIT_S = 10
@@ -536,6 +539,18 @@ class _Window:
         finally:
             self.park()  # pressing focuses the page, which brings the window forward
 
+    def tick(self, element) -> bool:
+        """Ticks a checkbox (never unticks one)."""
+        try:
+            pattern = element.GetCurrentPattern(TOGGLE_PATTERN).QueryInterface(self.api.IUIAutomationTogglePattern)
+            if pattern.CurrentToggleState != 1:
+                pattern.Toggle()
+            return True
+        except Exception:
+            return False
+        finally:
+            self.park()
+
     def expand(self, element, opened: bool = True) -> bool:
         """Opens (or closes) something that unfolds in place, like a message's 'Show details'."""
         try:
@@ -597,6 +612,8 @@ class _Window:
             state = results_state(len(self.rows(cells)), [name for name, _ in cells])
             if state != "loading":
                 return state
+            if not cells and any(NO_MATCHES.match(name) for name, _ in self.find(TEXT)):
+                return "empty"
             if time.monotonic() >= deadline:
                 return ""
             self.park()
@@ -742,6 +759,22 @@ class ChromeGmail:
             if DISCARD_BUTTON.match(name):
                 self.window.press(element)
                 return
+
+    def mark_listed_read(self) -> int:
+        """Ticks every unread mail in the list that is open and presses Mark as read once. -> how many stayed read."""
+        window = self.window
+        if window is None:
+            return 0
+        boxes = [element for name, element in window.find(CHECKBOX) if is_unread(name)]
+        ticked = sum(1 for element in boxes if window.tick(element))
+        if not ticked:
+            return 0
+        buttons = window.wait(lambda: [element for name, element in window.find(BUTTON) if READ_BUTTON.match(name)], 15)
+        if not buttons or not window.press(buttons[-1]):
+            return 0
+        window.wait(lambda: len(self.unread()) <= len(boxes) - ticked, 20)
+        time.sleep(SAVE_WAIT_S)
+        return max(0, len(boxes) - len(self.unread()))
 
     def keep_unread(self) -> bool:
         """Marks the open mail unread again: what Autopilot leaves for you should still look new in Gmail."""

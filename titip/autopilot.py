@@ -74,6 +74,7 @@ def tidy_query(since: int) -> str:
 MAX_TIDY_PER_CHECK = 3
 MAX_QUIET_PER_CHECK = 15
 MAX_UNREAD_KEPT = 60
+WHOLE_LIST = 50  # Gmail lists this many mails on a page
 
 
 class SourceError(Exception):
@@ -361,6 +362,16 @@ class Autopilot:
                     if not rows or (rows[0].key, len(rows)) == before:  # none left, or this one does not stay read
                         break
                     before, left = (rows[0].key, len(rows)), left - 1
+                    at_once = getattr(self.source, "mark_listed_read", None)
+                    if at_once:  # all of them with one press, instead of opening each
+                        done = at_once()
+                        opened += done
+                        if done:
+                            with self._lock:
+                                for row in rows:
+                                    self.state["tidied"].pop(row.key, None)
+                            self.source.close()
+                            continue
                     mail = self.source.read(rows[0], mailbox)
                     opened += 1
                     with self._lock:
@@ -377,7 +388,7 @@ class Autopilot:
             except Exception:
                 pass
         if opened:
-            self._note("left", f"Routine mail that needs nothing from you: {opened} opened, and it stays read.", name)
+            self._note("left", f"Routine mail that needs nothing from you: {opened} marked read.", name)
 
     def _list_unread(self, index: int) -> None:
         """Writes down what is still unread in the inbox (the first page), for the state."""
@@ -386,6 +397,10 @@ class Autopilot:
             rows = [row.text for row in self.source.unread()]
             with self._lock:
                 self.state["unread"] = rows[:MAX_UNREAD_KEPT]
+                if len(rows) < WHOLE_LIST:  # the whole inbox was seen: what is read by now waits for nobody
+                    mailbox = self.state["mailboxes"].get(str(index), "")
+                    self.state["held"] = [item for item in self.state["held"] if item.get("draft") or item.get("sending")
+                                          or item["mailbox"] != mailbox or any(item["subject"] in row for row in rows)]
         except SourceError:
             pass  # the passes before said so already
         finally:

@@ -528,6 +528,26 @@ class Tidy(unittest.TestCase):
             pilot._list_unread(0)
             self.assertEqual(pilot.state["unread"], ["unread, person"])
 
+    def test_routine_mail_is_marked_at_once_where_the_mailbox_can(self):
+        box = QuietBox(lambda: self.now)
+        for number in range(30):
+            box.put_other(f"digest{number}", "Nadia", box.address, "Daily digest", "Nine jobs ran")
+
+        def mark():
+            for row in box.rows:
+                row.entry["read"] = True
+            return len(box.rows)
+
+        box.mark_listed_read = mark
+        with tempfile.TemporaryDirectory() as home:
+            pilot = self.make(home, box)
+            pilot.state["mailboxes"]["0"] = box.address
+            pilot.state["held"] = [{"id": "1", "mailbox": box.address, "address": "", "subject": "Daily digest", "draft": ""},
+                                   {"id": "2", "mailbox": box.address, "address": "", "subject": "Other", "draft": "Hello"}]
+            pilot._quiet_mailbox(0, ["Daily digest"])
+            pilot._list_unread(0)
+            self.assertEqual((box.was_read, box.unread_copies("digest3"), [item["id"] for item in pilot.state["held"]]), ([], [], ["2"]))
+
     def test_routine_mail_that_does_not_stay_read_ends_the_pass(self):
         box = QuietBox(lambda: self.now, stuck=True)
         box.put_other("digest", "Nadia", box.address, "Daily digest", "Nine jobs ran")
